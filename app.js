@@ -1,0 +1,420 @@
+/* Cockpit: Dashboard aller Apps, Heute-Übersicht und Funktionswahl.
+   Ohne Konto: Wer den Gruppencode hat, sieht die Daten dieser Gruppe (Datenbank-Funktionen grp_*).
+   Vertrag für Apps: Jede App legt unter ihrem Namen in der Gruppe ab:
+     { funktionen: ["Termine", ...], heute: [{ funktion, titel, zeit (ISO), details }] }
+   Die Auswahl liegt unter dem Namen „cockpit“ in derselben Gruppe. */
+(function () {
+  'use strict';
+  const C = window.JC_CONFIG;
+  const $ = (id) => document.getElementById(id);
+  const SCHLUESSEL = 'cockpit.gruppe';
+  const SITZUNG = 'cockpit.sitzung';
+  const DOMAIN = '@haushalt.local';
+  document.body.dataset.farben = C.farben || 'user';
+
+  // Alle Apps mit eigener Seite (Dashboard). Jarvis bleibt Julius' eigene Oberfläche.
+  let APPS = [
+    { key: 'anouk', name: 'Anouk-App', url: 'https://wildner-visuals.github.io/anouk-app/', c: '#ffc857', konto: true },
+    { key: 'bucketshot', name: 'Bucket-Shot', url: 'https://wildner-visuals.github.io/bucket-shot/', c: '#ffb454' },
+    { key: 'bugoutbag', name: 'Bug-Out-Bag', url: 'https://wildner-visuals.github.io/bug-out-bag/', c: '#8fa6c4' },
+    { key: 'finanzrechner', name: 'Finanzrechner', url: 'https://wildner-visuals.github.io/finanzrechner/', c: '#4fd1b8', konto: true },
+    { key: 'fuerdich', name: 'Für dich', url: 'https://wildner-visuals.github.io/fuer-dich/', c: '#ff8fb1' },
+    { key: 'habit', name: 'Habit-Tracker', url: 'https://wildner-visuals.github.io/habit-tracker/', c: '#6ee7a8' },
+    { key: 'haus', name: 'Haus-Cockpit', url: 'https://wildner-visuals.github.io/haus-cockpit/', c: '#ff7a7a' },
+    { key: 'kochbuch', name: 'Kochbuch', url: 'https://wildner-visuals.github.io/kochbuch-app/', c: '#ff9f6e' },
+    { key: 'lager', name: 'Lager', url: 'https://wildner-visuals.github.io/lager/', c: '#d9b98a' },
+    { key: 'levelirl', name: 'Level IRL', url: 'https://wildner-visuals.github.io/level-irl/', c: '#b4f06a' },
+    { key: 'lougenuss', name: 'Lougenuss', url: 'https://wildner-visuals.github.io/lougenuss/', c: '#e98a9c' },
+    { key: 'lougenusscockpit', name: 'Lougenuss-Cockpit', url: 'https://wildner-visuals.github.io/lougenuss-cockpit/', c: '#f2a65a' },
+    { key: 'rauchfrei', name: 'Rauchfrei', url: 'https://wildner-visuals.github.io/rauchfrei/', c: '#6fd0ff' },
+    { key: 'todo', name: 'To-Do', url: 'https://wildner-visuals.github.io/to-do-app/', c: '#5fd4ff' },
+    { key: 'unterstuetzung', name: 'Unterstützung', url: 'https://wildner-visuals.github.io/unterstuetzung/', c: '#7fd8c8' },
+    { key: 'vergissmeinnicht', name: 'Vergissmeinnicht', url: 'https://wildner-visuals.github.io/vergissmeinnicht/', c: '#c792ea' },
+    { key: 'wochenbild', name: 'Wochenbild', url: 'https://wildner-visuals.github.io/wochenbild/', c: '#9db4ff' }
+  ];
+  // Ohne Konto (Gast-Cockpit): nur Apps, die über Gruppen geschützt sind. Konto-Apps bleiben persönlich.
+  const OHNE_KONTO = !C.konto;
+  if (OHNE_KONTO) APPS = APPS.filter((a) => !a.konto);
+
+  let gruppe = null;          // { id, name, code }
+  let auswahl = {};           // { appKey: [funktion, ...] }
+  let feeds = {};             // { appKey: { funktionen, heute, stand } }
+  let layout = { reihe: [], bereiche: [], zu: {}, aus: [] };   // Anordnung dieser Person
+  let alleLayouts = {};       // { Person: layout } in der Gruppe
+  let anordnen = false;
+
+  /* ---------- Speicher auf dem Gerät ---------- */
+  function gruppeLesen() { try { return JSON.parse(localStorage.getItem(SCHLUESSEL) || 'null'); } catch (e) { return null; } }
+  function gruppeSpeichern(g) { if (g) localStorage.setItem(SCHLUESSEL, JSON.stringify(g)); else localStorage.removeItem(SCHLUESSEL); }
+
+  /* ---------- Datenbank (nur Gruppenfunktionen, kein Konto) ---------- */
+  async function rpc(fn, body) {
+    let r;
+    try {
+      r = await fetch(C.url + '/rest/v1/rpc/' + fn, {
+        method: 'POST', cache: 'no-store',
+        headers: { apikey: C.key, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+    } catch (e) { throw new Error('Keine Verbindung. Du siehst den letzten Stand.'); }
+    if (!r.ok) {
+      let text = '';
+      try { text = (await r.json()).message || ''; } catch (e) { /* ohne Text */ }
+      throw new Error(/unbekannt/i.test(text) ? 'Gruppencode unbekannt.' : 'Serverfehler ' + r.status);
+    }
+    const t = await r.text();
+    return t ? JSON.parse(t) : null;
+  }
+  const lesen = async (app) => {
+    const zeilen = await rpc('grp_lesen', { p_code: gruppe.code, p_app: app });
+    return zeilen && zeilen[0] ? { daten: zeilen[0].data || {}, stand: zeilen[0].stand } : null;
+  };
+  const speichern = (app, daten) => rpc('grp_speichern', { p_code: gruppe.code, p_app: app, p_data: daten });
+
+  /* ---------- Hilfen ---------- */
+  const pad = (n) => String(n).padStart(2, '0');
+  function zeitText(iso) {
+    const d = new Date(iso);
+    if (isNaN(d)) return '';
+    const heute = new Date(); heute.setHours(0, 0, 0, 0);
+    const tag = new Date(d); tag.setHours(0, 0, 0, 0);
+    const n = Math.round((tag - heute) / 86400000);
+    const wann = n === 0 ? 'Heute' : n === 1 ? 'Morgen' : n === -1 ? 'Gestern' : d.toLocaleDateString('de-DE', { weekday: 'short', day: 'numeric', month: 'short' });
+    return wann + ', ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ' Uhr';
+  }
+  const el = (tag, text, klasse) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (klasse) e.className = klasse; return e; };
+  function meldung(text, art) {
+    const m = $('meldung');
+    m.textContent = text; m.className = 'meldung ' + (art || ''); m.hidden = false;
+    clearTimeout(meldung.t); meldung.t = setTimeout(() => { m.hidden = true; }, 4000);
+  }
+  function stand(text) { $('stand').textContent = text; }
+
+  /* ---------- Ansichten ---------- */
+  function zeige(id) { ['konto', 'gruppe', 'app'].forEach((x) => { $(x).hidden = x !== id; }); }
+  function reiter(name) {
+    ['dashboard', 'heute', 'auswahl'].forEach((n) => { $(n).hidden = n !== name; });
+    document.querySelectorAll('.reiter').forEach((b) => b.classList.toggle('aktiv', b.dataset.ansicht === name));
+    if (name === 'heute') heuteZeigen();
+    if (name === 'auswahl') auswahlZeigen();
+  }
+  document.querySelectorAll('.reiter').forEach((b) => b.addEventListener('click', () => reiter(b.dataset.ansicht)));
+
+  /* ---------- Konto (Anmeldung als Person) ---------- */
+  // Auf diesem Gerät merkt sich die App nur den Namen. Das Passwort wird bei Supabase geprüft.
+  function sitzungLesen() { try { return JSON.parse(localStorage.getItem(SITZUNG) || 'null'); } catch (e) { return null; } }
+  $('konto-text').textContent = 'Anmelden als ' + C.anzeigename + '.';
+  $('konto-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('konto-fehler').textContent = '';
+    try {
+      const r = await fetch(C.url + '/auth/v1/token?grant_type=password', {
+        method: 'POST', cache: 'no-store',
+        headers: { apikey: C.key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: C.konto + DOMAIN, password: $('passwort').value })
+      });
+      if (!r.ok) throw new Error(r.status === 400 ? 'Passwort stimmt nicht.' : 'Anmeldung fehlgeschlagen (' + r.status + ').');
+      localStorage.setItem(SITZUNG, JSON.stringify({ name: C.anzeigename }));
+      $('passwort').value = '';
+      starten();
+    } catch (err) { $('konto-fehler').textContent = err.message; }
+  });
+  $('abmelden').hidden = OHNE_KONTO;
+  $('anlage-form').hidden = OHNE_KONTO;
+  $('abmelden').addEventListener('click', () => {
+    localStorage.removeItem(SITZUNG);
+    gruppe = null; feeds = {}; auswahl = {};
+    zeige('konto');
+  });
+
+  /* ---------- Gruppe ---------- */
+  function gruppeFehler(t) { $('gruppe-fehler').textContent = t || ''; }
+  async function beitreten(code) {
+    gruppeFehler('');
+    try {
+      const treffer = await rpc('grp_beitreten', { p_code: code });
+      if (!treffer || !treffer[0]) throw new Error('Gruppencode unbekannt.');
+      gruppe = { id: treffer[0].id, name: treffer[0].name, code };
+      gruppeSpeichern(gruppe);
+      starten();
+    } catch (err) { gruppeFehler(err.message); }
+  }
+  $('beitritt-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    beitreten($('code').value.trim().toUpperCase());
+  });
+  $('anlage-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    gruppeFehler('');
+    try {
+      const neu = await rpc('grp_create', { p_name: $('gruppen-name').value.trim() });
+      if (!neu || !neu[0]) throw new Error('Gruppe konnte nicht angelegt werden.');
+      gruppe = { id: neu[0].id, name: neu[0].name, code: neu[0].code };
+      gruppeSpeichern(gruppe);
+      gruppeFehler('');
+      meldung('Gruppe angelegt. Code: ' + gruppe.code + ' (den Code an andere weitergeben)', 'erfolg');
+      starten();
+    } catch (err) { gruppeFehler(err.message); }
+  });
+  $('gruppe-wechseln').addEventListener('click', () => {
+    if (!confirm('Gruppe wechseln? Die Daten bleiben in der Datenbank.')) return;
+    gruppeSpeichern(null); gruppe = null; feeds = {}; auswahl = {};
+    zeige('gruppe');
+  });
+
+  /* ---------- Daten laden ---------- */
+  async function alleLaden() {
+    stand('Lade …');
+    const ergebnisse = await Promise.allSettled(APPS.map((a) => lesen(a.key)));
+    feeds = {};
+    let fehler = 0;
+    ergebnisse.forEach((r, i) => {
+      if (r.status === 'fulfilled' && r.value) feeds[APPS[i].key] = { daten: r.value.daten, stand: r.value.stand };
+      else if (r.status === 'rejected') fehler++;
+    });
+    const ausw = await lesen('cockpit').catch(() => null);
+    auswahl = (ausw && ausw.daten && ausw.daten.auswahl) || {};
+    alleLayouts = (ausw && ausw.daten && ausw.daten.layouts) || {};
+    layout = alleLayouts[C.anzeigename] || (ausw && ausw.daten && ausw.daten.layout) || { reihe: [], bereiche: [], zu: {}, aus: [] };
+    stand(fehler ? 'Stand unvollständig (' + fehler + ' Fehler)' : 'Stand: ' + new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }));
+  }
+
+  /* ---------- Dashboard: Reihenfolge, Bereiche, Ausblenden (wie im Jarvis-Cockpit) ---------- */
+  const ikon = (a) => a.url + 'icons/icon-192.png';
+  const appVon = (key) => APPS.find((a) => a.key === key);
+  const bereichVon = (key) => layout.zu[key] || '';
+
+  function layoutAufraeumen() {
+    const keys = APPS.map((a) => a.key);
+    layout.reihe = layout.reihe.filter((k) => keys.includes(k));
+    keys.forEach((k) => { if (!layout.reihe.includes(k)) layout.reihe.push(k); });
+    layout.aus = layout.aus.filter((k) => keys.includes(k));
+    Object.keys(layout.zu).forEach((k) => { if (!layout.bereiche.some((b) => b.id === layout.zu[k])) delete layout.zu[k]; });
+  }
+  async function layoutSpeichern() {
+    alleLayouts[C.anzeigename] = layout;
+    try { await speichern('cockpit', { auswahl, layouts: alleLayouts }); } catch (err) { meldung(err.message, 'fehler'); }
+  }
+  // Mit dem Finger ziehen (Griff „⠿ Ziehen“). Bleibt im eigenen Bereich.
+  function ziehen(e, key) {
+    e.preventDefault();
+    const griff = e.currentTarget, karte = griff.closest('.kachel');
+    griff.setPointerCapture(e.pointerId);
+    karte.classList.add('zieht');
+    const bewegen = (ev) => {
+      const unter = document.elementFromPoint(ev.clientX, ev.clientY);
+      const ziel = unter && unter.closest && unter.closest('.kachel[data-key]');
+      if (!ziel || ziel === karte || bereichVon(ziel.dataset.key) !== bereichVon(key)) return;
+      const r = ziel.getBoundingClientRect();
+      const hinten = ev.clientY > r.top + r.height / 2 || ev.clientX > r.left + r.width / 2;
+      ziel.parentNode.insertBefore(karte, hinten ? ziel.nextSibling : ziel);
+    };
+    const ende = () => {
+      griff.removeEventListener('pointermove', bewegen);
+      griff.removeEventListener('pointerup', ende);
+      griff.removeEventListener('pointercancel', ende);
+      karte.classList.remove('zieht');
+      const ordnung = [...document.querySelectorAll('#kacheln .kachel[data-key]')].map((x) => x.dataset.key);
+      layout.reihe = [...ordnung, ...layout.reihe.filter((k) => !ordnung.includes(k))];
+      layoutSpeichern();
+    };
+    griff.addEventListener('pointermove', bewegen);
+    griff.addEventListener('pointerup', ende);
+    griff.addEventListener('pointercancel', ende);
+  }
+
+  function verschieben(key, richtung) {
+    // Tauscht innerhalb des eigenen Bereichs mit dem Nachbarn
+    const gleich = layout.reihe.filter((k) => bereichVon(k) === bereichVon(key) && !layout.aus.includes(k));
+    const i = gleich.indexOf(key), j = gleich[i + richtung];
+    if (j === undefined) return;
+    const a = layout.reihe.indexOf(key), b = layout.reihe.indexOf(j);
+    [layout.reihe[a], layout.reihe[b]] = [layout.reihe[b], layout.reihe[a]];
+    layoutSpeichern(); kachelnZeigen();
+  }
+
+  function kachelnZeigen() {
+    layoutAufraeumen();
+    $('gruppen-titel').textContent = gruppe ? gruppe.name : 'Cockpit';
+    const k = $('kacheln'); k.replaceChildren();
+
+    const kachel = (a) => {
+      const f = feeds[a.key];
+      const karte = el(anordnen ? 'div' : 'a', null, 'karte kachel');
+      karte.dataset.key = a.key;
+      karte.style.setProperty('--c', a.c || 'var(--akzent)');
+      if (!anordnen) { karte.href = a.url; karte.target = '_blank'; karte.rel = 'noopener'; }
+      const bild = el('img'); bild.src = ikon(a); bild.alt = ''; bild.width = 52; bild.height = 52; bild.loading = 'lazy';
+      karte.appendChild(bild);
+      karte.appendChild(el('div', a.name, 'kachel-name'));
+      karte.appendChild(el('div', f ? 'Daten vorhanden' : 'Noch keine Daten', 'leise'));
+      if (anordnen) karte.appendChild(werkzeug(a));
+      return karte;
+    };
+
+    const werkzeug = (a) => {
+      const w = el('div', null, 'anordnen-werkzeug');
+      const griff = el('button', '⠿ Ziehen'); griff.type = 'button'; griff.className = 'griff';
+      griff.setAttribute('aria-label', 'Ziehen zum Verschieben');
+      griff.addEventListener('pointerdown', (e) => ziehen(e, a.key));
+      w.appendChild(griff);
+      const knopf = (text, fn, label) => {
+        const b = el('button', text); b.type = 'button'; b.setAttribute('aria-label', label);
+        b.addEventListener('click', (e) => { e.preventDefault(); fn(); }); return b;
+      };
+      w.appendChild(knopf('↑', () => verschieben(a.key, -1), 'nach oben'));
+      w.appendChild(knopf('↓', () => verschieben(a.key, 1), 'nach unten'));
+      const wahl = el('select'); wahl.setAttribute('aria-label', 'Bereich');
+      wahl.appendChild(new Option('Ohne Bereich', ''));
+      layout.bereiche.forEach((b) => wahl.appendChild(new Option(b.name, b.id)));
+      wahl.value = bereichVon(a.key);
+      wahl.addEventListener('change', () => {
+        if (wahl.value) layout.zu[a.key] = wahl.value; else delete layout.zu[a.key];
+        layoutSpeichern(); kachelnZeigen();
+      });
+      w.appendChild(wahl);
+      w.appendChild(knopf('Ausblenden', () => { layout.aus.push(a.key); layoutSpeichern(); kachelnZeigen(); }, 'ausblenden'));
+      return w;
+    };
+
+    const abschnitt = (titel, keys, id) => {
+      if (!keys.length && !anordnen) return;
+      const box = el('section', null, 'bereich');
+      const kopf = el('div', null, 'bereich-kopf');
+      kopf.appendChild(el('h2', titel));
+      if (id && anordnen) {
+        const weg = el('button', 'Bereich löschen'); weg.type = 'button';
+        weg.addEventListener('click', () => {
+          if (!confirm('Bereich „' + titel + '“ löschen? Die Apps bleiben erhalten.')) return;
+          layout.bereiche = layout.bereiche.filter((b) => b.id !== id); layoutSpeichern(); kachelnZeigen();
+        });
+        kopf.appendChild(weg);
+      }
+      box.appendChild(kopf);
+      const raster = el('div', null, 'kacheln');
+      keys.forEach((key) => { const a = appVon(key); if (a) raster.appendChild(kachel(a)); });
+      if (!keys.length) raster.appendChild(el('p', 'Leer. Apps dem Bereich zuordnen.', 'leise'));
+      box.appendChild(raster);
+      k.appendChild(box);
+    };
+
+    const sichtbar = layout.reihe.filter((key) => !layout.aus.includes(key));
+    layout.bereiche.forEach((b) => abschnitt(b.name, sichtbar.filter((key) => bereichVon(key) === b.id), b.id));
+    abschnitt(layout.bereiche.length ? 'Ohne Bereich' : 'Alle Apps', sichtbar.filter((key) => !bereichVon(key)), null);
+
+    if (anordnen && layout.aus.length) {
+      const box = el('section', null, 'bereich');
+      box.appendChild(el('h2', 'Ausgeblendet'));
+      layout.aus.forEach((key) => {
+        const a = appVon(key); if (!a) return;
+        const zeile = el('div', null, 'ausgeblendet-zeile');
+        zeile.appendChild(el('span', a.name));
+        const ein = el('button', 'Einblenden'); ein.type = 'button';
+        ein.addEventListener('click', () => { layout.aus = layout.aus.filter((x) => x !== key); layoutSpeichern(); kachelnZeigen(); });
+        zeile.appendChild(ein); box.appendChild(zeile);
+      });
+      k.appendChild(box);
+    }
+  }
+
+  $('anordnen').addEventListener('click', () => {
+    anordnen = !anordnen;
+    $('anordnen').textContent = anordnen ? 'Fertig' : 'Anordnen';
+    $('anordnen-leiste').hidden = !anordnen;
+    kachelnZeigen();
+  });
+  $('bereich-dazu').addEventListener('click', () => {
+    const name = $('bereich-name').value.trim().slice(0, 30);
+    if (!name) return;
+    layout.bereiche.push({ id: 'b' + Date.now().toString(36), name });
+    $('bereich-name').value = '';
+    layoutSpeichern(); kachelnZeigen();
+  });
+
+  function heuteZeigen() {
+    const liste = $('heute-liste'); liste.replaceChildren();
+    const eintraege = [];
+    APPS.forEach((a) => {
+      const gewaehlt = auswahl[a.key] || [];
+      const heute = (feeds[a.key] && feeds[a.key].daten && feeds[a.key].daten.heute) || [];
+      heute.forEach((x) => { if (gewaehlt.includes(x.funktion)) eintraege.push({ ...x, app: a }); });
+    });
+    eintraege.sort((x, y) => new Date(x.zeit) - new Date(y.zeit));
+    if (!eintraege.length) { liste.appendChild(el('p', 'Noch nichts ausgewählt oder keine Einträge. Wähle unter „Funktionen“ aus.', 'leise')); return; }
+    eintraege.forEach((x) => {
+      const karte = el('a', null, 'karte heute-karte');
+      karte.href = x.app.url; karte.target = '_blank'; karte.rel = 'noopener';
+      karte.appendChild(el('div', x.app.name + ' · ' + x.funktion, 'leise'));
+      karte.appendChild(el('div', x.titel, 'heute-titel'));
+      karte.appendChild(el('div', zeitText(x.zeit), 'leise'));
+      if (x.details) karte.appendChild(el('div', x.details, 'leise'));
+      liste.appendChild(karte);
+    });
+  }
+
+  let auswahlNeu = {};
+  function auswahlZeigen() {
+    auswahlNeu = JSON.parse(JSON.stringify(auswahl));
+    const liste = $('auswahl-liste'); liste.replaceChildren();
+    let gezeigt = 0;
+    APPS.forEach((a) => {
+      const funktionen = (feeds[a.key] && feeds[a.key].daten && feeds[a.key].daten.funktionen) || [];
+      if (!funktionen.length) return;
+      gezeigt++;
+      liste.appendChild(el('h3', a.name));
+      funktionen.forEach((f) => {
+        const zeile = el('label', null, 'auswahl-zeile');
+        const box = el('input'); box.type = 'checkbox';
+        box.checked = (auswahlNeu[a.key] || []).includes(f);
+        box.addEventListener('change', () => {
+          const liste2 = new Set(auswahlNeu[a.key] || []);
+          box.checked ? liste2.add(f) : liste2.delete(f);
+          auswahlNeu[a.key] = [...liste2];
+        });
+        zeile.appendChild(box); zeile.appendChild(el('span', f));
+        liste.appendChild(zeile);
+      });
+    });
+    if (!gezeigt) liste.appendChild(el('p', 'Noch keine Funktionen. Sobald eine App ihre Funktionen in der Gruppe ablegt, erscheinen sie hier.', 'leise'));
+  }
+  $('auswahl-speichern').addEventListener('click', async () => {
+    try {
+      await speichern('cockpit', { auswahl: auswahlNeu, layouts: alleLayouts });
+      auswahl = auswahlNeu;
+      meldung('Gespeichert.', 'erfolg');
+    } catch (err) { meldung(err.message, 'fehler'); }
+  });
+
+  $('neu-laden').addEventListener('click', () => starten());
+
+  /* ---------- Start ---------- */
+  async function starten() {
+    if (!OHNE_KONTO && !sitzungLesen()) { zeige('konto'); return; }
+    if (OHNE_KONTO) {
+      // Gast-Cockpit: Gruppencode aus dem Link (?code=…), sonst nur der Beitritt-Schirm
+      const link = new URLSearchParams(location.search).get('code');
+      if (!gruppe && link) { const c = link.trim().toUpperCase(); history.replaceState(null, '', location.pathname); await beitreten(c); return; }
+      $('person').textContent = '';
+    } else {
+      $('person').textContent = 'Angemeldet als ' + sitzungLesen().name;
+    }
+    if (!OHNE_KONTO && !gruppe && C.farben === 'user') {
+      // Julius' Fassung: eigene Gruppe für sich selbst, beim ersten Start angelegt
+      try {
+        const neu = await rpc('grp_create', { p_name: C.gruppenName });
+        if (neu && neu[0]) { gruppe = { id: neu[0].id, name: neu[0].name, code: neu[0].code }; gruppeSpeichern(gruppe); }
+      } catch (err) { meldung(err.message, 'fehler'); }
+    }
+    if (!gruppe) { zeige('gruppe'); return; }
+    zeige('app');
+    try {
+      await alleLaden();
+      kachelnZeigen();
+      heuteZeigen();
+    } catch (err) { meldung(err.message, 'fehler'); stand('Offline'); }
+  }
+  gruppe = gruppeLesen();
+  starten();
+
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+})();
