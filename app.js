@@ -10,7 +10,14 @@
   const SCHLUESSEL = 'cockpit.gruppe';
   const SITZUNG = 'cockpit.sitzung';
   const DOMAIN = '@haushalt.local';
+  const FREI_K = 'cockpit.frei';
+  // Registrierung: User-Cockpit mit eigenen Konten (E-Mail, Benutzername, Passwort). Apps nur nach Freischaltung durch Julius.
+  const REG = !!C.registrierung;
   document.body.dataset.farben = C.farben || 'user';
+  // Wörter je Fassung: Im User-Cockpit heißt der persönliche Bereich „Account“, Gruppen bleiben für Apps mit mehreren Personen.
+  const WORTE = C.farben === 'user'
+    ? { wort: 'Account', text: 'Mit Code auf einen Account zugreifen oder einen neuen Account anlegen.', neu: 'Oder neuen Account anlegen', knopf: 'Account anlegen', code: 'Account-Code' }
+    : { wort: 'Gruppe', text: 'Trete einer Gruppe mit Code bei oder lege eine eigene an.', neu: 'Oder eigene Gruppe anlegen', knopf: 'Gruppe anlegen', code: 'Gruppencode' };
 
   // Alle Apps mit eigener Seite (Dashboard). Jarvis bleibt Julius' eigene Oberfläche.
   let APPS = [
@@ -33,8 +40,9 @@
     { key: 'wochenbild', name: 'Wochenbild', url: 'https://wildner-visuals.github.io/wochenbild/', c: '#9db4ff' }
   ];
   // Ohne Konto (Gast-Cockpit): nur Apps, die über Gruppen geschützt sind. Konto-Apps bleiben persönlich.
-  const OHNE_KONTO = !C.konto;
+  const OHNE_KONTO = !C.konto && !REG;
   if (OHNE_KONTO) APPS = APPS.filter((a) => !a.konto);
+  let FREI = null;            // freigeschaltete Apps dieses Kontos (nur Registrierung), null = noch nicht geladen
 
   let gruppe = null;          // { id, name, code }
   let auswahl = {};           // { appKey: [funktion, ...] }
@@ -48,19 +56,20 @@
   function gruppeSpeichern(g) { if (g) localStorage.setItem(SCHLUESSEL, JSON.stringify(g)); else localStorage.removeItem(SCHLUESSEL); }
 
   /* ---------- Datenbank (nur Gruppenfunktionen, kein Konto) ---------- */
-  async function rpc(fn, body) {
+  async function rpc(fn, body, token) {
     let r;
     try {
       r = await fetch(C.url + '/rest/v1/rpc/' + fn, {
         method: 'POST', cache: 'no-store',
-        headers: { apikey: C.key, 'Content-Type': 'application/json' },
+        headers: Object.assign({ apikey: C.key, 'Content-Type': 'application/json' }, token ? { Authorization: 'Bearer ' + token } : {}),
         body: JSON.stringify(body)
       });
     } catch (e) { throw new Error('Keine Verbindung. Du siehst den letzten Stand.'); }
     if (!r.ok) {
-      let text = '';
-      try { text = (await r.json()).message || ''; } catch (e) { /* ohne Text */ }
-      throw new Error(/unbekannt/i.test(text) ? 'Gruppencode unbekannt.' : 'Serverfehler ' + r.status);
+      let text = '', code = '';
+      try { const j = await r.json(); text = j.message || ''; code = j.code || ''; } catch (e) { /* ohne Text */ }
+      // Eigene Fehlertexte der Datenbank (P0001) direkt anzeigen, z. B. bei der Registrierung
+      throw new Error(/unbekannt/i.test(text) ? 'Gruppencode unbekannt.' : code === 'P0001' && text ? text : 'Serverfehler ' + r.status);
     }
     const t = await r.text();
     return t ? JSON.parse(t) : null;
@@ -103,27 +112,89 @@
   /* ---------- Konto (Anmeldung als Person) ---------- */
   // Auf diesem Gerät merkt sich die App nur den Namen. Das Passwort wird bei Supabase geprüft.
   function sitzungLesen() { try { return JSON.parse(localStorage.getItem(SITZUNG) || 'null'); } catch (e) { return null; } }
-  $('konto-text').textContent = 'Anmelden als ' + C.anzeigename + '.';
+  // Sitzung: Name plus Anmeldetoken (für die Konto-Gruppe in der Datenbank), wird per Refresh-Token erneuert.
+  function kontoSpeichern(t, name) {
+    localStorage.setItem(SITZUNG, JSON.stringify({ name, token: t.access_token, refresh: t.refresh_token, ablauf: Date.now() + (t.expires_in || 3600) * 1000 }));
+  }
+  async function kontoToken() {
+    const s = sitzungLesen();
+    if (!s || !s.token) return null;
+    if (s.ablauf && Date.now() < s.ablauf - 60000) return s.token;
+    let r;
+    try {
+      r = await fetch(C.url + '/auth/v1/token?grant_type=refresh_token', {
+        method: 'POST', cache: 'no-store',
+        headers: { apikey: C.key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: s.refresh })
+      });
+    } catch (e) { return s.token; }          // offline: letzter Stand
+    if (!r.ok) { localStorage.removeItem(SITZUNG); return null; }
+    const t = await r.json();
+    kontoSpeichern(t, s.name);
+    return t.access_token;
+  }
+  $('konto-text').textContent = REG ? 'Melde dich an oder erstelle ein Konto. Apps schaltet Julius für dich frei.' : 'Anmelden als ' + C.anzeigename + '.';
+  if (REG) {
+    $('email').hidden = false; $('email-label').hidden = false; $('email').required = true; $('zu-reg').hidden = false;
+    $('zu-reg').addEventListener('click', () => { $('konto-form').hidden = true; $('reg-form').hidden = false; $('konto-fehler').textContent = ''; });
+    $('zu-login').addEventListener('click', () => { $('reg-form').hidden = true; $('konto-form').hidden = false; $('konto-fehler').textContent = ''; });
+  }
+  async function anmelden(email, passwort) {
+    const r = await fetch(C.url + '/auth/v1/token?grant_type=password', {
+      method: 'POST', cache: 'no-store',
+      headers: { apikey: C.key, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password: passwort })
+    });
+    if (!r.ok) throw new Error(r.status === 400 ? (REG ? 'E-Mail oder Passwort stimmt nicht.' : 'Passwort stimmt nicht.') : 'Anmeldung fehlgeschlagen (' + r.status + ').');
+    const t = await r.json();
+    let name = C.anzeigename;
+    if (REG) {
+      try {
+        const p = await fetch(C.url + '/rest/v1/profile?select=benutzername', { cache: 'no-store', headers: { apikey: C.key, Authorization: 'Bearer ' + t.access_token } });
+        const z = p.ok ? await p.json() : [];
+        if (z[0]) name = z[0].benutzername;
+      } catch (e) { /* Name bleibt Standard */ }
+    }
+    kontoSpeichern(t, name);
+  }
   $('konto-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     $('konto-fehler').textContent = '';
     try {
-      const r = await fetch(C.url + '/auth/v1/token?grant_type=password', {
-        method: 'POST', cache: 'no-store',
-        headers: { apikey: C.key, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: C.konto + DOMAIN, password: $('passwort').value })
-      });
-      if (!r.ok) throw new Error(r.status === 400 ? 'Passwort stimmt nicht.' : 'Anmeldung fehlgeschlagen (' + r.status + ').');
-      localStorage.setItem(SITZUNG, JSON.stringify({ name: C.anzeigename }));
+      await anmelden(REG ? $('email').value.trim().toLowerCase() : C.konto + DOMAIN, $('passwort').value);
       $('passwort').value = '';
       starten();
     } catch (err) { $('konto-fehler').textContent = err.message; }
   });
+  $('reg-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('konto-fehler').textContent = '';
+    const knopf = e.target.querySelector('button[type=submit]'); knopf.disabled = true;
+    const email = $('reg-email').value.trim().toLowerCase(), pass = $('reg-pass').value;
+    try {
+      await rpc('konto_registrieren', { p_benutzername: $('reg-name').value.trim(), p_email: email, p_passwort: pass });
+      await anmelden(email, pass);
+      $('reg-pass').value = '';
+      $('reg-form').hidden = true; $('konto-form').hidden = false;
+      starten();
+    } catch (err) { $('konto-fehler').textContent = err.message; }
+    finally { knopf.disabled = false; }
+  });
   $('abmelden').hidden = OHNE_KONTO;
   $('anlage-form').hidden = OHNE_KONTO;
+  $('gruppe-text').textContent = WORTE.text;
+  $('code-label').textContent = WORTE.code;
+  $('anlage-text').textContent = WORTE.neu;
+  $('anlage-knopf').textContent = WORTE.knopf;
+  $('gruppe-wechseln').setAttribute('aria-label', WORTE.wort + ' wechseln');
+  // Konto-Fassung (Tinkerbell): ein fester Account pro Anmeldung, kein Wechseln
+  $('gruppe-wechseln').hidden = (!OHNE_KONTO && C.farben !== 'user') || REG;
   $('abmelden').addEventListener('click', () => {
     localStorage.removeItem(SITZUNG);
-    gruppe = null; feeds = {}; auswahl = {};
+    localStorage.removeItem(FREI_K);
+    gruppeSpeichern(null);
+    gruppe = null; feeds = {}; auswahl = {}; FREI = null;
+    $('hinweise').hidden = true; $('hinweise').replaceChildren();
     zeige('konto');
   });
 
@@ -152,12 +223,12 @@
       gruppe = { id: neu[0].id, name: neu[0].name, code: neu[0].code };
       gruppeSpeichern(gruppe);
       gruppeFehler('');
-      meldung('Gruppe angelegt. Code: ' + gruppe.code + ' (den Code an andere weitergeben)', 'erfolg');
+      meldung(WORTE.wort + ' angelegt. Code: ' + gruppe.code + ' (den Code an andere weitergeben)', 'erfolg');
       starten();
     } catch (err) { gruppeFehler(err.message); }
   });
   $('gruppe-wechseln').addEventListener('click', () => {
-    if (!confirm('Gruppe wechseln? Die Daten bleiben in der Datenbank.')) return;
+    if (!confirm(WORTE.wort + ' wechseln? Die Daten bleiben in der Datenbank.')) return;
     gruppeSpeichern(null); gruppe = null; feeds = {}; auswahl = {};
     zeige('gruppe');
   });
@@ -302,6 +373,8 @@
     layout.bereiche.forEach((b) => abschnitt(b.name, sichtbar.filter((key) => bereichVon(key) === b.id), b.id));
     abschnitt(layout.bereiche.length ? 'Ohne Bereich' : 'Alle Apps', sichtbar.filter((key) => !bereichVon(key)), null);
 
+    if (REG && !APPS.length) k.appendChild(el('p', 'Noch keine Apps freigeschaltet. Julius schaltet sie für dich frei, du bekommst dann einen Hinweis.', 'leise'));
+
     if (anordnen && layout.aus.length) {
       const box = el('section', null, 'bereich');
       box.appendChild(el('h2', 'Ausgeblendet'));
@@ -388,22 +461,79 @@
   $('neu-laden').addEventListener('click', () => starten());
 
   /* ---------- Start ---------- */
+  /* Sichtbarkeit (von Jarvis gesetzt, Tabelle app_sichtbarkeit): welche Apps diese Fassung zeigt.
+     Ohne Eintrag oder ohne Tabelle bleibt es bei allen Apps. Lougenuss-Cockpit heißt in Jarvis „lougenuss“. */
+  const SICHT_FELD = C.farben === 'user' ? 'user_cockpit' : 'lu_cockpit';
+  let ALLE_APPS = null;
+  const appId = (a) => (a.key === 'lougenusscockpit' ? 'lougenuss' : a.key);
+  // Mit Registrierung zählt zusätzlich die Freischaltung des Kontos: ohne Freischaltung keine App.
+  const freigegeben = (a) => !REG || !!(FREI && FREI.has(appId(a)));
+  async function sichtbarkeitAnwenden() {
+    if (!ALLE_APPS) ALLE_APPS = APPS.slice();
+    try {
+      const r = await fetch(C.url + '/rest/v1/app_sichtbarkeit?select=app_id,' + SICHT_FELD, { cache: 'no-store', headers: { apikey: C.key } });
+      if (!r.ok) throw new Error('Sichtbarkeit ' + r.status);
+      const map = Object.fromEntries((await r.json()).map((z) => [z.app_id, z[SICHT_FELD]]));
+      APPS = ALLE_APPS.filter((a) => { const id = appId(a); return (!(id in map) || map[id]) && freigegeben(a); });
+    } catch (e) { APPS = ALLE_APPS.filter(freigegeben); }
+  }
+
+  /* Freigaben und Hinweise des Kontos (nur Registrierung). Ohne Netz gilt der letzte bekannte Stand. */
+  function hinweiseZeigen(liste, tok) {
+    const box = $('hinweise'); box.replaceChildren();
+    liste.forEach((h) => box.appendChild(el('div', h.text, 'hinweis')));
+    // Benachrichtigung auf dem Gerät (solange die App geöffnet wird); Push im Hintergrund braucht den Server-Schlüssel
+    if ('Notification' in window && liste.length) {
+      if (Notification.permission === 'granted') {
+        navigator.serviceWorker.ready.then((reg) => liste.forEach((h) => reg.showNotification('Cockpit', { body: h.text, icon: 'icons/icon-192.png', tag: 'hinweis-' + h.id }))).catch(() => {});
+      } else if (Notification.permission === 'default') {
+        const k = el('button', 'Hinweise als Benachrichtigung erlauben', 'knopf zweit klein'); k.type = 'button';
+        k.addEventListener('click', () => Notification.requestPermission().then(() => hinweiseZeigen(liste, tok)));
+        box.appendChild(k);
+      }
+    }
+    box.hidden = !box.children.length;
+    if (liste.length) rpc('konto_hinweise_gelesen', {}, tok).catch(() => {});
+  }
+  async function freigabenLaden(tok) {
+    const kopf = { apikey: C.key, Authorization: 'Bearer ' + tok };
+    try {
+      const [a, h] = await Promise.all([
+        fetch(C.url + '/rest/v1/konto_apps?select=app_id', { cache: 'no-store', headers: kopf }),
+        fetch(C.url + '/rest/v1/konto_hinweise?select=id,text&gelesen=eq.false&order=erstellt', { cache: 'no-store', headers: kopf })
+      ]);
+      if (!a.ok) throw new Error('Freigaben ' + a.status);
+      const ids = (await a.json()).map((z) => z.app_id);
+      localStorage.setItem(FREI_K, JSON.stringify(ids));
+      FREI = new Set(ids);
+      hinweiseZeigen(h.ok ? await h.json() : [], tok);
+    } catch (e) {
+      try { FREI = new Set(JSON.parse(localStorage.getItem(FREI_K) || '[]')); } catch (e2) { FREI = new Set(); }
+    }
+  }
+
   async function starten() {
-    if (!OHNE_KONTO && !sitzungLesen()) { zeige('konto'); return; }
+    await sichtbarkeitAnwenden();
     if (OHNE_KONTO) {
       // Gast-Cockpit: Gruppencode aus dem Link (?code=…), sonst nur der Beitritt-Schirm
       const link = new URLSearchParams(location.search).get('code');
       if (!gruppe && link) { const c = link.trim().toUpperCase(); history.replaceState(null, '', location.pathname); await beitreten(c); return; }
       $('person').textContent = '';
     } else {
+      // Mit Konto: der Account gehört zur Anmeldung und liegt in der Datenbank, nicht nur auf dem Gerät.
+      const tok = await kontoToken();
+      if (!tok) { zeige('konto'); return; }
       $('person').textContent = 'Angemeldet als ' + sitzungLesen().name;
-    }
-    if (!OHNE_KONTO && !gruppe && C.farben === 'user') {
-      // Julius' Fassung: eigene Gruppe für sich selbst, beim ersten Start angelegt
-      try {
-        const neu = await rpc('grp_create', { p_name: C.gruppenName });
-        if (neu && neu[0]) { gruppe = { id: neu[0].id, name: neu[0].name, code: neu[0].code }; gruppeSpeichern(gruppe); }
-      } catch (err) { meldung(err.message, 'fehler'); }
+      // Tinkerbell (Partner-Fassung): immer ihr Account, ohne Code. Mit Registrierung gehört der Account immer zur Anmeldung.
+      // Das User-Cockpit ohne Registrierung nimmt den Account auf diesem Gerät.
+      if (C.farben !== 'user' || REG) gruppe = null;
+      if (REG) { await freigabenLaden(tok); await sichtbarkeitAnwenden(); }
+      if (!gruppe) {
+        try {
+          const konto = await rpc('konto_gruppe', { p_name: REG ? sitzungLesen().name : C.gruppenName }, tok);
+          if (konto && konto[0]) { gruppe = { id: konto[0].id, name: konto[0].name, code: konto[0].code }; gruppeSpeichern(gruppe); }
+        } catch (err) { meldung(err.message, 'fehler'); }
+      }
     }
     if (!gruppe) { zeige('gruppe'); return; }
     zeige('app');
