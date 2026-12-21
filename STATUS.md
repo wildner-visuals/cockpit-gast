@@ -2,6 +2,9 @@
 
 Ein Code, zwei Fassungen (`config.js`: `farben: 'partner'` = Lou/Tinkerbell, `farben: 'user'` = User-Cockpit). Live: Lou = Repo `cockpit-tinkerbell`, User = Repo `cockpit-gast`. Beim Veröffentlichen alle Dateien außer `config.js` und `README.md` in beide Repos.
 
+## Stand 22.12.2026: Apps sortieren (cockpit-v22)
+- Auf der Apps-Seite neben „Anordnen“: Manuell, Meist genutzt, A–Z, Z–A (innerhalb jedes Bereichs). Warum: bei vielen Apps nicht alles von Hand ordnen. Ziehen oder Pfeile in einer Sortierung übernehmen sie als neue eigene Reihenfolge. Je Gerät. Offen: nur mit Schein-Konto am Mac geprüft. Das Cockpit hat keine Umschaltung groß/klein (nur Jarvis).
+
 ## Stand 19.12.2026, Runde 5 (cockpit-v19)
 - Atempause fest oben bei Heute: Karte mit atmendem Kreis und Start-Knopf (auch im Mehr-Menü und in der Suche). Vollbild schöner: Fortschrittsring über die ganze Minute, Wellen beim Ein- und Ausatmen, Leuchten beim Halten, Schein im Hintergrund. Mit „Bewegung reduzieren“ keine Animation. Warum: Julius wollte die Pause immer sichtbar bei Heute statt im Menü versteckt. Offen: nur am Mac geprüft, nicht auf dem iPhone/iPad. Gilt auch im Gast-Cockpit (ein Code), weil keine eigene Trennung gewünscht war.
 
@@ -32,3 +35,6 @@ Ein Code, zwei Fassungen (`config.js`: `farben: 'partner'` = Lou/Tinkerbell, `fa
 - Look: Stylesheet komplett neu (vorher 61 KB Reste aus Jarvis, jetzt 19 KB). Kacheln mit App-Farbe, grüner/gelber Punkt zeigt, wie frisch der Stand ist. Schalter statt Kästchen bei „Einrichten“.
 - Funktion: Herunterziehen lädt neu, alle 5 Minuten leises Nachladen, letzter Stand erscheint sofort beim Öffnen (auch ohne Netz). Neu laden springt nicht mehr auf Heute.
 - Geprüft am Mac mit erfundenen Daten (Mock der Datenbank): beide Fassungen, Abhaken, Dashboard, Einrichten, Suche. Nicht geprüft: iPhone, echte Anmeldung, echte Daten, Herunterziehen per Touch.
+
+## 21.12.2026 Feinschliff-Durchgang
+- Knöpfe reagieren beim Antippen, sauberere Überschriften, sichtbarer Tastaturfokus; wo vorhanden: Support/Account scrollen mit statt zu verdecken, Anmelde-Tor in App-Farbe mit Symbol. Warum: Julius wollte alle Apps schöner und feiner. Geprüft: Mac (headless, erfundene Daten), nicht am iPhone.
