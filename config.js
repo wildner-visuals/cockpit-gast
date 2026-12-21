@@ -13,3 +13,4 @@ window.JC_CONFIG = {
   /* Öffentlicher Schlüssel für Push-Nachrichten (VAPID). Der geheime Teil liegt nur auf dem Mac. */
   pushSchluessel: 'BFmuY7v7LRsOsY5LVZbRe8WeOSCmMNuQrCMduHHvNK73LtSXbyDsyRIbNb-Zu82rgLxFguw2UiKp2W5QdDK_8t0'
 };
+window.PUSH_APP = 'User-Cockpit';
